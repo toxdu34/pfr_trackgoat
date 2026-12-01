@@ -1,0 +1,1 @@
+Colorie chaque pixel par entité
