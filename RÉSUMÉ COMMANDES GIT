@@ -1,0 +1,26 @@
+RÉCUPÉRER LE TRAVAIL DES AUTRES
+
+git pull origin main
+
+
+
+CRÉER SA BRANCHE 
+git switch -c ma-branche-SCOTT
+
+ENREGISTER AVEC COMMIT
+
+git add fichier1
+git commit -m "Description claire de la modification"
+
+PUSH
+
+git push -u origin ma-branche-SCOTT
+git push
+
+ET MERGE
+
+git checkout main
+git pull origin main
+git merge ma-branche
+git push origin main
+git branch -d ma-branche-SCOTT # supprimer la branche locale fusionnée
