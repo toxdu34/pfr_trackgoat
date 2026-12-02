@@ -32,13 +32,14 @@ Sauf mention contraire, les chiffres sont obtenus hors ligne (lissage avant-arri
 **Limites communes.**
 - Tout est mesuré sur la même heure et la même caméra. La tenue sur une autre heure reste à vérifier, avec les annotations de 19 h–21 h demandées dans `protocole_annotation.md`.
 - Le test a servi à choisir plusieurs fois (R2, R3, R5, R6) : ses chiffres sont un peu optimistes. La validation est petite et a été lue à chaque entrée.
+- Les réglages R5 et R6 ont été choisis avec un seul classifieur auto-entraîné. Avec l'enveloppe actuelle, quatre entraînements sur les mêmes données donnent de 83,0 à 90,9 % de moyenne sur le test (R7).
 - L'enveloppe du parc (R2) est calculée à partir des boîtes annotées de toute l'heure, test compris. Elle ne décrit que la géométrie fixe du parc, pas les identités ; sur un nouveau site, on la tracerait une fois à la main.
 
 ## Réglages en vigueur
 
 | Paramètre | Rôle | SAM 3.1 | YOLO (détection) | YOLO-seg | Origine |
 |---|---|---|---|---|---|
-| `hull_slack` | tolérance autour de l'enveloppe du parc, en pixels | 20 | 20 | 20 | R2, a priori |
+| `hull_slack` | tolérance autour de l'enveloppe du parc, en pixels | 20 | 20 | 20 | R2, a priori ; enveloppe remise en cause en R8 |
 | `min_len` | durée minimale d'une piste, en pas (5 pas = 1 s) | 0 | 0 | 0 | R2 |
 | `contact_merge` | séparation la plus longue qui ne met pas fin à un contact, en pas | 10 | 5 | 5 | R2, R3, R5 |
 | `contact_min_steps` | durée minimale d'un contact, en pas | 5 | 5 | 5 | R2, R3, R5 |
@@ -164,13 +165,92 @@ Vérifications :
 - `e2e_identify.py`, relancé sur les probabilités en cache, redonne exactement les chiffres ci-dessus (`results/e2e_yoloseg_selftrain_*_r6`, sur la machine de calcul : `results/` n'est pas versionné) ; les résultats SAM sont inchangés ;
 - les scripts de `scripts/reglages/` régénèrent à l'identique `yoloseg_grid_test.csv` et `tau_accept_test.csv`.
 
+## R7 — G02 : rééquilibrage des classes, et variabilité d'une graine à l'autre (3 décembre)
+
+**Question.** G02 est la chèvre la moins représentée dans l'auto-apprentissage (1 402 découpes, contre 1 817 à 2 683 pour les autres) et celle qui cumule le plus d'erreurs (R5). Un échantillonnage équilibré pendant l'entraînement, où chaque chèvre est tirée aussi souvent que les autres, l'aiderait-il ?
+
+**Essais** (`equilibrage_g02.sh`, puis `equilibrage_graines.py`).
+- Mêmes pseudo-étiquettes et mêmes hyperparamètres que selftrain_r1 (R4) ; seuls changent l'échantillonnage et la graine.
+- Plan 2 × 2 : sans équilibrage, graine 0 (selftrain_r1, déjà entraîné) et graine 1 ; équilibré, graines 0 et 1. Deux graines par condition, pour savoir si un écart dépasse ce que donne un simple changement de graine.
+- Évaluation de bout en bout sur les pistes YOLO-seg, préréglage `yoloseg` inchangé.
+- Règle écrite avant l'entraînement : on adopte l'équilibrage si, sur le test, la moyenne des deux graines équilibrées dépasse celle des deux graines non équilibrées de plus d'une chèvre et de plus de l'écart entre deux graines d'une même condition, et si elle n'est pas inférieure sur la validation.
+
+| Classifieur | Image seule, test B | G02, image seule | Test, moyenne 5/10/30 s | Validation | G02 sur le test (10 s) |
+|---|---|---|---|---|---|
+| Sans équilibrage, graine 0 (selftrain_r1, en place) | 93,8 % | non mesuré | 90,9 % | 95,2 % | 10/20 |
+| Sans équilibrage, graine 1 | 94,8 % | 12/14 | 83,8 % | 95,2 % | 13/20 |
+| Équilibré, graine 0 | 91,5 % | 11/14 | 83,0 % | 95,6 % | 13/20 |
+| Équilibré, graine 1 | 94,3 % | 11/14 | 87,8 % | 95,6 % | 13/20 |
+
+**Décision : non adopté, on garde selftrain_r1.** Sur le test, la moyenne des graines équilibrées est de 85,4 %, contre 87,4 % sans équilibrage (−2,0 points), alors que deux graines d'une même condition s'écartent déjà de 7,1 points. En image seule, l'équilibrage n'aide pas G02 non plus : 11 images sur 14 pour les deux graines équilibrées, 12 pour la graine 1 non équilibrée.
+
+**Ce que l'essai révèle : avec l'enveloppe actuelle, le score de bout en bout dépend beaucoup de la graine.** À données et réglages identiques, la graine 1 sans équilibrage fait mieux que selftrain_r1 en image seule (94,8 contre 93,8 %), mais perd 7 points de bout en bout (83,8 contre 90,9 %). La précision reste d'au moins 98,7 % pour les quatre modèles : les points perdus sont des chèvres laissées « incertaines », pas des erreurs. Pour chacune, `equilibrage_graines.py` regarde si, au même instant, son identité est portée par une piste rattachée à aucune chèvre annotée.
+
+| Test, appel toutes les 10 s | Incertaines | dont identité portée par une piste non annotée | Chèvres les plus touchées |
+|---|---|---|---|
+| selftrain_r1 | 19 | 12 | G02 (10) |
+| Sans équilibrage, graine 1 | 40 | 36 | G11 (15), G04 (11), G02 (7) |
+| Équilibré, graine 0 | 43 | 34 | G11 (15), G04 (11), G02 (7) |
+| Équilibré, graine 1 | 29 | 23 | G11 (15), G02 (7) |
+
+C'est le mécanisme de R8 : une piste qui n'est pas une chèvre du parc prend l'identité d'une chèvre du parc, et celle-ci reste « incertaine ». La victime change avec la graine : G02 pour selftrain_r1, G11 et G04 pour les autres.
+
+Pour le vérifier, on a refait le calcul avec le contour tracé à la main de R8. Ce calcul a été fait après coup, pour comprendre ; il ne choisit rien.
+
+| Moyenne 5/10/30 s | Test, enveloppe actuelle | Test, contour | Validation, enveloppe actuelle | Validation, contour |
+|---|---|---|---|---|
+| selftrain_r1 | 90,9 % | 93,9 % | 95,2 % | 94,9 % |
+| Sans équilibrage, graine 1 | 83,8 % | 94,4 % | 95,2 % | 94,5 % |
+| Équilibré, graine 0 | 83,0 % | 92,5 % | 95,6 % | 94,9 % |
+| Équilibré, graine 1 | 87,8 % | 93,6 % | 95,6 % | 94,9 % |
+
+- Sur le test, avec le contour, les identités prises par une piste non annotée tombent de 12–36 à 1–4 (appel toutes les 10 s) : les pistes en cause sont presque toutes hors du contour. L'écart entre les quatre classifieurs passe de 7,9 points (83,0–90,9 %) à 1,9 point (92,5–94,4 %).
+- Sur la validation, aucune chèvre voisine ne prend d'identité, et les quatre classifieurs restent entre 95,2 et 95,6 %. Le contour y coûte 0,3 à 0,7 point pour chacun : à 30 s, une chèvre reçoit une mauvaise étiquette.
+- Pour R8, la décision reste différée et la règle ne change pas. Ces chiffres montrent seulement que le gain du contour sur le test ne tient pas à un classifieur particulier.
+
+**Conséquence pour les chiffres annoncés.** Avec l'enveloppe actuelle, les 90,9 % de moyenne sur le test (R6) sont ceux du meilleur des quatre classifieurs ; une autre graine aurait donné 83 à 88 %. selftrain_r1 n'a pas été choisi pour ce score, puisqu'il existait avant l'essai, mais ce chiffre ne doit pas être présenté comme stable. Les réglages de R5 et R6 ont été choisis avec ce seul classifieur.
+
+Fichiers : `scripts/reglages/equilibrage_g02.sh` (entraînements et évaluations), `scripts/reglages/equilibrage_graines.py` (règle et diagnostic), `docs/reglages/equilibrage_entrainement.csv` (image seule, par chèvre), `docs/reglages/equilibrage_graines.csv` (bout en bout). Options `--reuse-pseudo`, `--balance` et `--seed` de `self_train.py`. Les quatre modèles sont dans `work/selftrain_*` sur la machine de calcul.
+
+## R8 — Contour du parc : des chèvres du parc voisin passent le filtre (3 décembre)
+
+**Constat.** En préparant la pré-annotation de 19 h–21 h, on a regardé les boîtes de YOLO-seg sur les minutes 40 et 50 de 18 h. Les 14 chèvres sont couvertes, mais il reste 4 à 6 boîtes en trop par image. Plusieurs reviennent aux mêmes endroits : ce sont des chèvres du parc voisin, couchées derrière la clôture du haut. À 18 h 50, l'une d'elles porte l'étiquette G02, et la vraie G02 reste « incertaine ».
+
+**Cause.** Le filtre garde les objets dont le centre est dans l'enveloppe convexe des coins des boîtes annotées de toute l'heure (en jaune ci-dessous). En haut, la clôture est courbe sur l'image fisheye et les coins des boîtes la dépassent : l'enveloppe inclut une bande du parc voisin.
+
+![Contour du parc](images/contour_parc_ch1.jpg)
+
+*Jaune : enveloppe actuelle. Magenta : contour tracé à la main. Points rouges : centres annotés des minutes 0–33.*
+
+**Premier essai** (`pen_filter.py`) : enveloppe convexe des centres annotés des minutes 0–33 seulement, tolérance 0, 20 ou 40 px. Règle écrite avant : sur le test, meilleure variante qui ne perd aucune chèvre annotée ; on l'adopte si elle gagne plus d'une chèvre sur le test sans faire moins bien sur la validation.
+- La règle retient ±20 px : sur le test, YOLO-seg passe de 90,9 à 95,0 % de moyenne, et G02 de 10/20 à 20/20 avec un appel toutes les 5 s.
+- Sur la validation, cette variante perd une chèvre annotée (une chèvre passe à un endroit où aucune n'était allée pendant les minutes 0–33) et descend de 95,2 à 92,9 %. **Non adoptée.**
+- ±40 px fait mieux sur les deux (94,4 % et 95,9 %), mais on ne l'a remarqué qu'après avoir lu la validation : la choisir reviendrait à régler sur la validation.
+
+**Second essai** (`pen_polygon.py`) : contour tracé à la main sur l'image 0 de 18 h, avant toute évaluation (`docs/reglages/parc_ch1.json`). Il suit le pied de la clôture en haut, à droite et en bas, le cornadis à gauche, et s'élargit en haut à gauche pour contenir tous les centres annotés des minutes 0–33. La tolérance reste celle du préréglage (20 px). Règle écrite avant : aucune chèvre perdue ni sur le test ni sur la validation, plus d'une chèvre gagnée sur le test, validation non inférieure.
+
+| YOLO-seg, moyenne 5/10/30 s | Test | Validation | G02 sur le test (appel toutes les 10 s) |
+|---|---|---|---|
+| Enveloppe actuelle | 90,9 % | 95,2 % | 10/20 |
+| Contour tracé à la main | **93,9 %** | 94,9 % | **19/20** |
+
+- Aucune chèvre annotée n'est perdue, ni sur le test (277) ni sur la validation (95). Les objets par pas passent de 18,6 à 15,4 sur le test.
+- La validation perd une chèvre à 30 s (91,8 → 90,8 %) et une à 60 s. C'est dans le bruit, mais la règle demandait « non inférieure » : **non adopté pour l'instant**.
+- La validation ne contient pas le problème : G02 y est reconnue 5 fois sur 7 avec les deux filtres. Le test, lui, le contient, et le contour le corrige.
+- SAM : aucun gain sur le test (93,5 % dans les deux cas), validation +0,3 point. Non adopté.
+
+**Décision différée, règle fixée dès maintenant.** Quand les images annotées de 19 h–21 h seront disponibles, on comparera une seule fois les deux filtres sur YOLO-seg (classifieur et préréglage en place à ce moment-là). On adoptera le contour tracé à la main s'il ne perd aucune chèvre annotée et s'il fait au moins aussi bien que l'enveloppe actuelle en moyenne à 5, 10 et 30 s.
+
+R7 a refait cette comparaison avec quatre classifieurs : le contour gagne de 3,0 à 10,6 points sur le test et en perd 0,3 à 0,7 sur la validation, chaque fois. Cela ne change ni la décision ni la règle.
+
 ## Questions ouvertes
 
-1. **Autre heure.** Aucun réglage n'a été vérifié en dehors de 18 h–19 h. C'est la priorité dès que les annotations de 19 h–21 h existeront.
+1. **Autre heure.** Aucun réglage n'a été vérifié en dehors de 18 h–19 h. C'est la priorité dès que les annotations de 19 h–21 h existeront ; elles trancheront aussi R8.
 2. **p_swap 0,01 pour SAM** (R2) : meilleur à 30 s sur le test et sur la validation, à confirmer sur une autre heure.
 3. **accept < 0,3** n'a pas été testé pour YOLO-seg.
-4. **G02** : le classifieur la reconnaît mal, faute de découpes. Piste : rééquilibrer les classes à l'entraînement.
-5. **Temps réel** : seule la passe avant est disponible pour l'instant. Un lissage à retard fixe (afficher l'identité avec quelques secondes de retard) n'est pas encore écrit.
+4. **G02** : une bonne partie de ses erreurs vient des chèvres voisines qui prennent son identité (R8). Le rééquilibrage des classes n'aide pas (R7).
+5. **Variabilité entre graines** (R7) : avec l'enveloppe actuelle, le score du test varie de 8 points selon la graine d'entraînement ; avec le contour tracé à la main, de 2 points. Un chiffre de bout en bout obtenu avec un seul entraînement est donc à prendre avec cette marge.
+6. **Temps réel** : seule la passe avant est disponible pour l'instant. Un lissage à retard fixe (afficher l'identité avec quelques secondes de retard) n'est pas encore écrit.
 
 ## Ajouter une entrée
 

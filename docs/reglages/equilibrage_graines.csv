@@ -1,0 +1,17 @@
+modele,equilibre,ensemble,filtre,annotees,rattachees,acc5,fausses5,incertaines5,prises_par_piste_non_annotee5,acc10,fausses10,incertaines10,prises_par_piste_non_annotee10,manquees10,acc30,fausses30,incertaines30,prises_par_piste_non_annotee30,score
+selftrain_r1,False,test,actuel,280,277,0.918,0,20,16,0.914,2,19,12,G02:10 G04:1 G05:4 G08:1 G09:2 G10:1 G12:2 G14:3,0.896,3,23,12,0.9093
+nobal_s1,False,test,actuel,280,277,0.85,0,39,35,0.843,1,40,36,G02:7 G04:11 G05:4 G08:1 G10:1 G11:15 G12:2 G14:3,0.821,3,44,31,0.838
+bal_s0,True,test,actuel,280,277,0.843,0,41,35,0.832,1,43,34,G02:7 G04:11 G05:4 G08:1 G09:3 G10:1 G11:15 G12:2 G14:3,0.814,2,47,32,0.8297
+bal_s1,True,test,actuel,280,277,0.886,1,28,23,0.879,2,29,23,G02:7 G04:1 G05:4 G08:1 G10:1 G11:15 G12:2 G14:3,0.868,3,31,20,0.8777
+selftrain_r1,False,val,actuel,98,95,0.969,0,0,0,0.969,0,0,0,G01:1 G02:2,0.918,0,5,1,0.952
+nobal_s1,False,val,actuel,98,95,0.959,0,1,0,0.969,0,0,0,G01:1 G02:2,0.929,0,4,0,0.9523
+bal_s0,True,val,actuel,98,95,0.969,0,0,0,0.969,0,0,0,G01:1 G02:2,0.929,0,4,0,0.9557
+bal_s1,True,val,actuel,98,95,0.959,0,1,0,0.969,0,0,0,G01:1 G02:2,0.939,0,3,1,0.9557
+selftrain_r1,False,test,contour,280,277,0.936,0,15,5,0.946,0,12,1,G02:1 G04:1 G05:3 G08:1 G09:3 G10:1 G12:2 G14:3,0.936,2,13,2,0.9393
+nobal_s1,False,test,contour,280,277,0.95,0,11,5,0.95,0,11,3,G02:1 G04:2 G05:3 G08:1 G09:1 G10:1 G12:2 G14:3,0.932,2,14,5,0.944
+bal_s0,True,test,contour,280,277,0.932,0,16,5,0.939,1,13,4,G02:1 G04:4 G05:2 G08:1 G09:3 G10:1 G12:2 G14:3,0.904,2,22,5,0.925
+bal_s1,True,test,contour,280,277,0.936,2,13,5,0.95,1,10,1,G02:2 G04:1 G05:3 G08:1 G09:1 G10:1 G12:2 G14:3,0.921,2,17,3,0.9357
+selftrain_r1,False,val,contour,98,95,0.969,0,0,0,0.969,0,0,0,G01:1 G02:2,0.908,1,5,0,0.9487
+nobal_s1,False,val,contour,98,95,0.959,0,1,0,0.969,0,0,0,G01:1 G02:2,0.908,1,5,0,0.9453
+bal_s0,True,val,contour,98,95,0.969,0,0,0,0.969,0,0,0,G01:1 G02:2,0.908,1,5,0,0.9487
+bal_s1,True,val,contour,98,95,0.959,0,1,0,0.969,0,0,0,G01:1 G02:2,0.918,1,4,0,0.9487

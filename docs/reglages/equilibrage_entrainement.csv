@@ -1,0 +1,5 @@
+modele,equilibre,graine,decoupes_pseudo,test_B_image_seule,test_B_hongrois,test_B_G01,test_B_G02,test_B_G03,test_B_G04,test_B_G05,test_B_G06,test_B_G07,test_B_G08,test_B_G09,test_B_G10,test_B_G11,test_B_G12,test_B_G13,test_B_G14
+selftrain_r1,False,0,19141,0.938,0.967,,,,,,,,,,,,,,
+nobal_s1,False,1,19141,0.948,0.981,1.0,0.857,0.786,1.0,0.812,1.0,1.0,1.0,0.933,1.0,1.0,0.882,1.0,1.0
+bal_s0,True,0,19141,0.915,0.962,1.0,0.786,0.643,1.0,0.688,1.0,1.0,1.0,0.867,1.0,0.857,0.941,1.0,1.0
+bal_s1,True,1,19141,0.943,0.986,1.0,0.786,0.786,1.0,0.875,1.0,1.0,1.0,0.867,1.0,1.0,0.882,1.0,1.0
