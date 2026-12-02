@@ -1,0 +1,280 @@
+"""Identification de bout en bout sur la période de test : pistes + classifieur d'apparence + affectation par HMM.
+
+1. Pistes : fichiers JSONL de segments produits par yolo_track_chunks.py (ou SAM 3) pour les segments de test.
+2. Apparence : un MiewID à 14 classes affiné (appearance_trackcrops.py, entraîné sur les minutes
+   précédentes) note une découpe pleine résolution de chaque piste à chaque pas (calculé une fois, mis en cache).
+3. Identité : un HMM par chèvre sur les pistes + un algorithme hongrois à chaque pas (goat_id.assign), avec les
+   indices du classifieur fournis selon un calendrier (toutes les k secondes, ou déclenché par événement avec un plafond).
+4. Évaluation aux images annotées : chaque chèvre annotée est associée à une piste par IoU des boîtes, et
+   l'étiquette prédite de la piste est comparée à l'annotation.
+
+Utilisation : python e2e_identify.py --chunks work/chunks_ch1_18h --tracks work/yolo_ch1_18h --range 40-59 \
+           --video V_5x.mp4 --ann ANN.parquet --weights results/.../miewid_trackcrops_box.pt --out OUT
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+import time
+from collections import defaultdict
+from pathlib import Path
+
+import cv2
+import numpy as np
+import pandas as pd
+import torch
+import torchvision.transforms as T
+from PIL import Image
+from scipy.optimize import linear_sum_assignment
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+from goat_id import AssignParams, Evidence, TrackTable, classifier_loglr, detect_contacts, identify  # noqa: E402
+from goat_id.backbones import IMAGENET  # noqa: E402
+from goat_id.events import contacts_by_step  # noqa: E402
+from appearance_finetune import Net  # noqa: E402
+from sam3_eval_chunks import box_iou  # noqa: E402
+
+
+def load_tracks(chunks_dir: Path, tracks_dir: Path, ks: list[int]):
+    """Fusionne les fichiers de segments en une seule TrackTable sur les images globales de la vidéo 5x (images de frontière comptées une fois)."""
+    meta = json.loads((chunks_dir / "meta.json").read_text())
+    step = meta["step"]
+    frames: dict[int, list[dict]] = {}
+    for k in ks:
+        with (tracks_dir / f"chunk_{k:03d}.jsonl").open() as f:
+            for line in f:
+                r = json.loads(line)
+                if r.get("type") == "header":
+                    continue
+                frames.setdefault(k * step + r["frame"], r["objects"])
+    gfs = sorted(frames)
+    table = TrackTable(step_hz=5.0)
+    table.masks = []  # par pas : liste de RLE (ou None), dans le même ordre que table.objs[t]
+    for g in gfs:
+        objs = sorted(frames[g], key=lambda o: o["obj_id"])
+        table.append([o["obj_id"] for o in objs], [o["box_xywh"] for o in objs], [o["score"] for o in objs], frame=g)
+        table.masks.append([o.get("mask_rle") for o in objs])
+    return meta, table
+
+
+def to_full(meta, box):
+    x0, y0, _, _ = meta["crop_xywh"]
+    ow, oh = meta["out_size"]
+    s = meta["scale"]
+    bx, by, bw, bh = box
+    return [x0 + bx * ow / s, y0 + by * oh / s, bw * ow / s, bh * oh / s]
+
+
+@torch.no_grad()
+def classify_all(meta, table: TrackTable, video: str, weights: str, n_classes: int, size: int, pad: float,
+                 device: str = "cuda", steps: set[int] | None = None, use_mask: bool = False) -> list[np.ndarray]:
+    """Probabilités du classifieur pour chaque piste à chaque pas (ou seulement à `steps` ; les autres restent uniformes).
+    Avec use_mask, les pixels hors du masque SAM de la piste sont mis en gris (comme dans build_track_crops.py)."""
+    from goat_id.sam3_io import rle_decode
+    x0, y0, _, _ = meta["crop_xywh"]
+    ow, oh = meta["out_size"]
+    sc = meta["scale"]
+    ch_w, ch_h = int(round(ow / sc)), int(round(oh / sc))
+    net = Net(n_classes).to(device).eval()
+    net.load_state_dict(torch.load(weights, map_location=device))
+    tf = T.Compose([T.Resize((size, size)), T.ToTensor(), T.Normalize(*IMAGENET)])
+    want = {f: t for t, f in enumerate(table.frames) if steps is None or t in steps}
+    probs: list[np.ndarray] = [np.full((len(o), n_classes), 1.0 / n_classes) for o in table.objs]
+    cap = cv2.VideoCapture(video)
+    last = max(want)
+    batch, index = [], []
+
+    def flush():
+        if not batch:
+            return
+        x = torch.stack(batch).to(device)
+        with torch.autocast("cuda", dtype=torch.float16):
+            p = torch.softmax(net(x)[0].float(), 1).cpu().numpy()
+        for (t, j), pr in zip(index, p):
+            probs[t][j] = pr
+        batch.clear()
+        index.clear()
+
+    for fi in range(last + 1):
+        ok = cap.grab()
+        if not ok:
+            break
+        if fi not in want:
+            continue
+        _, im = cap.retrieve()
+        t = want[fi]
+        H, W = im.shape[:2]
+        probs[t] = np.zeros((len(table.objs[t]), n_classes))
+        rgb = cv2.cvtColor(im, cv2.COLOR_BGR2RGB)
+        for j, box in enumerate(table.boxes[t]):
+            x, y, w, h = to_full(meta, box)
+            a0, b0 = int(max(0, x - pad * w)), int(max(0, y - pad * h))
+            a1, b1 = int(min(W, x + w + pad * w)), int(min(H, y + h + pad * h))
+            if a1 - a0 < 8 or b1 - b0 < 8:
+                probs[t][j] = 1.0 / n_classes
+                continue
+            crop = rgb[b0:b1, a0:a1]
+            if use_mask:
+                rle = table.masks[t][j]
+                if rle is None:
+                    probs[t][j] = 1.0 / n_classes
+                    continue
+                # projeter la fenêtre de découpe dans le masque de l'image du segment et ne redimensionner que cette fenêtre
+                m = rle_decode(rle)
+                cx0, cy0 = int(np.floor((a0 - x0) * sc)), int(np.floor((b0 - y0) * sc))
+                cx1, cy1 = int(np.ceil((a1 - x0) * sc)), int(np.ceil((b1 - y0) * sc))
+                win = np.zeros((max(cy1 - cy0, 1), max(cx1 - cx0, 1)), np.uint8)
+                sy0, sx0 = max(cy0, 0), max(cx0, 0)
+                sy1, sx1 = min(cy1, m.shape[0]), min(cx1, m.shape[1])
+                if sy1 > sy0 and sx1 > sx0:
+                    win[sy0 - cy0:sy1 - cy0, sx0 - cx0:sx1 - cx0] = m[sy0:sy1, sx0:sx1]
+                win = cv2.resize(win, (a1 - a0, b1 - b0), interpolation=cv2.INTER_NEAREST)
+                crop = np.where(win[..., None] > 0, crop, 127).astype(np.uint8)
+            batch.append(tf(Image.fromarray(crop)))
+            index.append((t, j))
+            if len(batch) == 256:
+                flush()
+    flush()
+    return probs
+
+
+def schedule_mask(table: TrackTable, kind: str, sec: float, contacts) -> list[np.ndarray]:
+    """Détermine quelles entrées (pas, piste) reçoivent un appel au classifieur."""
+    hz = table.step_hz
+    out = [np.zeros(len(o), bool) for o in table.objs]
+    if kind == "every":
+        stride = max(1, int(round(sec * hz)))
+        # décalage de phase (multiple de 1 s) pour que les calendriers espacés n'échantillonnent pas exactement
+        # les images annotées, situées à des minutes entières ; sinon le classifieur « verrait » toujours l'instant d'évaluation
+        offset = (stride // 2) // 5 * 5
+        for t in range(offset, table.T, stride):
+            out[t][:] = True
+        return out
+    ev = contacts_by_step(contacts)
+    tmax, delay = int(round(sec * hz)), int(round(2 * hz))
+    pending: dict[int, set] = defaultdict(set)
+    last: dict[int, int] = {}
+    for t in range(table.T):
+        for a, b in ev.get(t, []):
+            pending[t].update((a, b))
+            pending[t + delay].update((a, b))
+        want = pending.pop(t, set())
+        for j, o in enumerate(table.objs[t].tolist()):
+            if o in want or o not in last or t - last[o] >= tmax:
+                out[t][j] = True
+                last[o] = t
+    return out
+
+
+def evaluate(meta, table: TrackTable, labels, ann: pd.DataFrame, goats: list[str], iou_thr: float = 0.3) -> dict:
+    gi = {g: i for i, g in enumerate(goats)}
+    pos = {f: t for t, f in enumerate(table.frames)}
+    n = correct = labelled = matched = 0
+    for vf, g in ann.groupby("video_frame"):
+        if vf not in pos:
+            continue
+        t = pos[vf]
+        sb = np.array([to_full(meta, b) for b in table.boxes[t]]).reshape(-1, 4)
+        gb = g[["x", "y", "w", "h"]].to_numpy(float)
+        iou = box_iou(gb, sb)
+        hit = {}
+        if iou.size:
+            r, c = linear_sum_assignment(-iou)
+            hit = {i: j for i, j in zip(r, c) if iou[i, j] >= iou_thr}
+        for i, goat in enumerate(g.goat_id):
+            n += 1
+            if i not in hit:
+                continue
+            matched += 1
+            lab = int(labels[t][hit[i]])
+            labelled += lab >= 0
+            correct += lab == gi[goat]
+    return {"annotated_goats": n, "matched_to_track": matched, "accuracy": round(correct / n, 3),
+            "precision": round(correct / max(labelled, 1), 3), "coverage": round(labelled / n, 3)}
+
+
+def main() -> None:
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--chunks", required=True)
+    ap.add_argument("--tracks", required=True)
+    ap.add_argument("--range", default="40-59")
+    ap.add_argument("--video", required=True)
+    ap.add_argument("--ann", required=True)
+    ap.add_argument("--weights", required=True)
+    ap.add_argument("--out", required=True)
+    ap.add_argument("--size", type=int, default=384)
+    ap.add_argument("--pad", type=float, default=0.15)
+    ap.add_argument("--tau", type=float, default=0.3)
+    ap.add_argument("--mask", action="store_true", help="grise les pixels hors du masque de la piste (pistes SAM uniquement)")
+    ap.add_argument("--schedules", default="every:0.2,every:1,every:5,every:10,every:30,every:60,event:30,event:60")
+    ap.add_argument("--classify-every", type=float, default=0.0,
+                    help="n'exécute le classifieur que toutes les k secondes (0 = à chaque pas) ; limite le calcul")
+    args = ap.parse_args()
+    out = Path(args.out)
+    out.mkdir(parents=True, exist_ok=True)
+    a, b = (int(v) for v in args.range.split("-"))
+    meta, table = load_tracks(Path(args.chunks), Path(args.tracks), list(range(a, b + 1)))
+    ann = pd.read_parquet(args.ann)
+    goats = sorted(ann.goat_id.unique())
+    cache = out / "probs.npz"
+    t0 = time.time()
+    if cache.exists():
+        z = np.load(cache, allow_pickle=True)
+        probs = list(z["probs"])
+    else:
+        steps = None
+        if args.classify_every > 0:
+            stride = max(1, int(round(args.classify_every * table.step_hz)))
+            steps = set(range(0, table.T, stride)) | {table.frames.index(f) for f in ann.video_frame.unique()
+                                                       if f in table.frames}
+        probs = classify_all(meta, table, args.video, args.weights, len(goats), args.size, args.pad,
+                             steps=steps, use_mask=args.mask)
+        np.savez(cache, probs=np.array(probs, dtype=object))
+    print(f"classifieur : {sum(len(p) for p in probs)} découpes en {time.time() - t0:.0f} s", flush=True)
+    contacts = detect_contacts(table)
+    n = len(goats)
+    rows = []
+
+    # référence : décisions image par image, sans suivi
+    lab_argmax = [p.argmax(1) if len(p) else np.zeros(0, int) for p in probs]
+    lab_hung = []
+    for p in probs:
+        lab = np.full(len(p), -1)
+        if len(p):
+            r, c = linear_sum_assignment(-np.log(p + 1e-9))
+            lab[r] = c
+        lab_hung.append(lab)
+    rows.append({"method": "per-frame argmax (no tracking)", "calls_per_goat_min": 300 / 1,
+                 **evaluate(meta, table, lab_argmax, ann, goats)})
+    rows.append({"method": "per-frame Hungarian (no tracking)", "calls_per_goat_min": 300 / 1,
+                 **evaluate(meta, table, lab_hung, ann, goats)})
+    minutes = table.T / table.step_hz / 60
+    for kind, sec in [(s.split(":")[0], float(s.split(":")[1])) for s in args.schedules.split(",")]:
+        mask = schedule_mask(table, kind, sec, contacts)
+        for smoothing in ("forward_backward", "forward"):
+            ev = Evidence(n)
+            calls = 0
+            for t in range(table.T):
+                for j in np.flatnonzero(mask[t]):
+                    ev.add(t, int(table.objs[t][j]), classifier_loglr(probs[t][j], args.tau))
+                    calls += 1
+            labels, _, _ = identify(table, ev, n, AssignParams(smoothing=smoothing), contacts=contacts)
+            n_tracks_avg = np.mean([len(o) for o in table.objs])
+            rows.append({"method": f"HMM {smoothing}, classifier {kind} {sec:g}s",
+                         "calls_per_goat_min": round(calls / minutes / max(n_tracks_avg, 1), 1),
+                         **evaluate(meta, table, labels, ann, goats)})
+            print(rows[-1], flush=True)
+    df = pd.DataFrame(rows)
+    df.to_csv(out / "e2e_results.csv", index=False)
+    md = ["| " + " | ".join(df.columns) + " |", "|" + "---|" * len(df.columns)]
+    md += ["| " + " | ".join(str(v) for v in r) + " |" for r in df.itertuples(index=False)]
+    (out / "summary.md").write_text("\n".join(md) + "\n")
+    print(df.to_string(index=False))
+
+
+if __name__ == "__main__":
+    main()
