@@ -39,7 +39,6 @@ def main() -> None:
     ap.add_argument("--out", required=True)
     ap.add_argument("--every", type=float, default=5.0)
     ap.add_argument("--n-goats", type=int, default=14)
-    ap.add_argument("--tau", type=float, default=0.3)
     ap.add_argument("--mask", action="store_true", help="griser les pixels hors du masque de la piste")
     add_track_args(ap)
     args = ap.parse_args()
@@ -57,9 +56,10 @@ def main() -> None:
     top1 = []
     for t in sorted(steps):
         for j, o in enumerate(table.objs[t].tolist()):
-            ev.add(t, o, classifier_loglr(probs[t][j], args.tau))
+            ev.add(t, o, classifier_loglr(probs[t][j], settings["tau"]))
             top1.append(float(probs[t][j].max()))
-    labels, _, _ = identify(table, ev, n, AssignParams(p_swap=settings["p_swap"]), contacts=contacts)
+    labels, _, _ = identify(table, ev, n, AssignParams(p_swap=settings["p_swap"], accept=settings["accept"]),
+                            contacts=contacts)
     total = sum(len(l) for l in labels)
     labelled = sum(int((l >= 0).sum()) for l in labels)
     per_goat = np.zeros(n)

@@ -51,8 +51,9 @@ def pseudo_label_hour(chunks: Path, sam: Path, video: str, tag: str, weights: st
     ev = Evidence(14)
     for t in range(0, table.T, stride):
         for j, o in enumerate(table.objs[t].tolist()):
-            ev.add(t, o, classifier_loglr(probs[t][j], args.tau))
-    labels, confs, _ = identify(table, ev, 14, AssignParams(p_swap=settings["p_swap"]), contacts=contacts)
+            ev.add(t, o, classifier_loglr(probs[t][j], settings["tau"]))
+    labels, confs, _ = identify(table, ev, 14, AssignParams(p_swap=settings["p_swap"], accept=settings["accept"]),
+                                contacts=contacts)
     runs = [r for r in label_runs(table, labels, confs)
             if r["goat"] >= 0 and r["mean_conf"] >= args.min_conf and r["end_s"] - r["start_s"] >= args.min_run_s]
     every = max(1, int(round(args.every_s * table.step_hz)))
@@ -114,7 +115,6 @@ def main() -> None:
     ap.add_argument("--every-s", type=float, default=2.0)
     ap.add_argument("--min-conf", type=float, default=0.95)  # les études de pseudo-étiquettes utilisent des seuils très élevés
     ap.add_argument("--min-run-s", type=float, default=20.0)
-    ap.add_argument("--tau", type=float, default=0.3)
     ap.add_argument("--train-chunk-max", type=int, default=33)
     ap.add_argument("--test-min", type=int, default=40)
     ap.add_argument("--epochs", type=int, default=8)

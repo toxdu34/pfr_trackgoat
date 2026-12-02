@@ -111,7 +111,10 @@ def load_tracks(chunks_dir: Path, tracks_dir: Path, ks: list[int], link: str = "
         prev_k = k
     gfs = sorted(frames)
     table = TrackTable(step_hz=5.0)
-    table.tracker = "yolo" if continuous else "sam"  # choisit le préréglage de TRACKER_PRESETS
+    # choisit le préréglage de TRACKER_PRESETS : SAM (segments indépendants), YOLO-seg (suivi continu avec
+    # masques) ou YOLO détection (suivi continu, boîtes seules)
+    has_masks = any(o.get("mask_rle") for objs in frames.values() for o in objs)
+    table.tracker = "sam" if not continuous else ("yoloseg" if has_masks else "yolo")
     table.masks = []  # par pas : liste de RLE (ou None), dans le même ordre que table.objs[t]
     for g in gfs:
         objs = sorted(frames[g], key=lambda o: o["obj_id"])
@@ -168,14 +171,21 @@ def filter_table(meta, table: TrackTable, hull_slack: float | None = 20.0, min_l
     return out, keep
 
 
-# Réglages par traqueur (balayage du 2 décembre, 18 h, minutes 40–59).
-# SAM 3 n'a fait aucun échange d'identité sur 826 chèvres-minutes : p_swap bas. Ses boîtes de chèvres
-# couchées côte à côte oscillent autour du seuil de contact : on fusionne les séparations de moins de
-# 2 s et on ignore les contacts de moins de 1 s. Sans ces réglages, ~1 400 contacts par minute font
-# fuir les identités et le HMM ne propage presque plus rien.
+# Réglages par traqueur. Chaque valeur, son origine et les essais qui la justifient sont consignés dans
+# docs/journal_reglages.md (entrées R1 à R6) ; ne pas modifier une valeur sans y ajouter une entrée.
+# - SAM 3 n'a fait aucun échange d'identité sur 826 chèvres-minutes : p_swap bas. Ses boîtes de chèvres
+#   couchées côte à côte oscillent autour du seuil de contact : on fusionne les séparations de moins de
+#   2 s et on ignore les contacts de moins de 1 s (R2).
+# - YOLO-seg : indices du classifieur non atténués (tau = 1) et seuil d'étiquetage abaissé à 0,3 (R6) ;
+#   le regroupement des contacts et p_swap sont ceux de YOLO, sans effet mesurable sur YOLO-seg (R5).
+# - tau = 0,3 et accept = 0,5 pour SAM et YOLO : valeurs choisies a priori, inchangées (R6).
 TRACKER_PRESETS = {
-    "sam": {"hull_slack": 20.0, "min_len": 0, "contact_merge": 10, "contact_min_steps": 5, "p_swap": 0.02},
-    "yolo": {"hull_slack": 20.0, "min_len": 0, "contact_merge": 5, "contact_min_steps": 5, "p_swap": 0.2},
+    "sam": {"hull_slack": 20.0, "min_len": 0, "contact_merge": 10, "contact_min_steps": 5, "p_swap": 0.02,
+            "tau": 0.3, "accept": 0.5},
+    "yolo": {"hull_slack": 20.0, "min_len": 0, "contact_merge": 5, "contact_min_steps": 5, "p_swap": 0.2,
+             "tau": 0.3, "accept": 0.5},
+    "yoloseg": {"hull_slack": 20.0, "min_len": 0, "contact_merge": 5, "contact_min_steps": 5, "p_swap": 0.2,
+                "tau": 1.0, "accept": 0.3},
 }
 
 
@@ -186,6 +196,8 @@ def add_track_args(ap: argparse.ArgumentParser) -> None:
     g.add_argument("--contact-merge", type=int, help="séparations fusionnées dans un même contact, en pas")
     g.add_argument("--contact-min-steps", type=int, help="durée minimale d'un contact, en pas")
     g.add_argument("--p-swap", type=float, help="probabilité d'échange à la fin d'un contact")
+    g.add_argument("--tau", type=float, help="atténuation des indices du classifieur (1 = non atténués)")
+    g.add_argument("--accept", type=float, help="probabilité a posteriori minimale pour donner une étiquette")
 
 
 def prepare_tracks(meta, table: TrackTable, args=None):
@@ -344,7 +356,6 @@ def main() -> None:
     ap.add_argument("--out", required=True)
     ap.add_argument("--size", type=int, default=384)
     ap.add_argument("--pad", type=float, default=0.15)
-    ap.add_argument("--tau", type=float, default=0.3)
     ap.add_argument("--mask", action="store_true", help="grise les pixels hors du masque de la piste (pistes SAM uniquement)")
     ap.add_argument("--schedules", default="every:0.2,every:1,every:5,every:10,every:30,every:60,event:30,event:60")
     ap.add_argument("--classify-every", type=float, default=0.0,
@@ -402,10 +413,10 @@ def main() -> None:
             calls = 0
             for t in range(table.T):
                 for j in np.flatnonzero(mask[t]):
-                    ev.add(t, int(table.objs[t][j]), classifier_loglr(probs[t][j], args.tau))
+                    ev.add(t, int(table.objs[t][j]), classifier_loglr(probs[t][j], settings["tau"]))
                     calls += 1
-            labels, _, _ = identify(table, ev, n, AssignParams(smoothing=smoothing, p_swap=settings["p_swap"]),
-                                    contacts=contacts)
+            params = AssignParams(smoothing=smoothing, p_swap=settings["p_swap"], accept=settings["accept"])
+            labels, _, _ = identify(table, ev, n, params, contacts=contacts)
             n_tracks_avg = np.mean([len(o) for o in table.objs])
             rows.append({"method": f"HMM {smoothing}, classifier {kind} {sec:g}s",
                          "calls_per_goat_min": round(calls / minutes / max(n_tracks_avg, 1), 1),

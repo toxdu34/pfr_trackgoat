@@ -64,6 +64,8 @@ Le test A reprend les 280 découpes annotées. Le test B utilise les 211 découp
 
 ## 3. Identification de bout en bout et fréquence de ré-identification
 
+> Chiffres du 2 décembre au matin, avec les pistes YOLO de détection et sans réglage. Les réglages faits depuis (pistes SAM, YOLO-seg, auto-apprentissage) et leurs résultats sont dans [journal_reglages.md](journal_reglages.md).
+
 Sur les minutes 40–59, aucune étiquette humaine n'est utilisée. Le système combine les pistes YOLO, le classifieur avec arrière-plan et le HMM (lissage avant-arrière et appariement hongrois). Il est évalué sur les 280 chèvres annotées. Les instants où le classifieur est appelé sont décalés par rapport aux images d'évaluation.
 
 | Appel du classifieur | Appels par chèvre et par minute | Chèvres bien identifiées | Étiquettes justes parmi celles données |

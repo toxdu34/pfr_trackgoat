@@ -5,6 +5,7 @@ Ce dossier attribue à chaque piste de suivi, à chaque instant, l'une des 14 ch
 - Étapes et commandes : [../docs/pipeline.md](../docs/pipeline.md)
 - Format des pistes attendu (pour brancher votre SAM 3) : [../docs/format_sorties_sam3.md](../docs/format_sorties_sam3.md)
 - Résultats du 2 décembre : [../docs/resultats_2026-12-02.md](../docs/resultats_2026-12-02.md)
+- Réglages et leur justification : [../docs/journal_reglages.md](../docs/journal_reglages.md) (scripts des essais dans `scripts/reglages/`)
 
 ## Contenu
 
