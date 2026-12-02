@@ -74,6 +74,15 @@ def test_exclusion_labels_last_free_track():
     assert lab_off[2].tolist()[2] == -1
 
 
+def test_exclusion_survives_goat_with_all_mass_on_used_track():
+    from goat_id.assign import _assign_step
+    # colonnes : piste 0, piste 1, absente. Les chèvres 0 et 1 se disputent la piste 0 sans masse ailleurs (0/0 à la
+    # passe d'exclusion, cas rencontré à 19 h) ; la chèvre 2 doit quand même recevoir la piste 1.
+    G = np.array([[1.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 0.45, 0.05]])
+    labels, _ = _assign_step(G, 2, AssignParams())
+    assert labels[0] in (0, 1) and labels[1] == 2
+
+
 def test_mark_model_prefers_true_goat():
     mm = MarkModel(["V", "T", "T1"], ["V", "T", "T1", None], confusable={"T": "T1", "T1": "T"})
     llr = mm.llr(1)  # le lecteur lit « T »

@@ -143,7 +143,9 @@ def _assign_step(G: np.ndarray, k: int, p: AssignParams) -> tuple[np.ndarray, np
         free_g = [g for g in range(P.shape[0]) if g not in used]
         if free_o and free_g:
             sub = P[np.ix_(free_g, free_o)]
-            sub = sub / (sub.sum(axis=1, keepdims=True) + absent[free_g][:, None])
+            # Une chèvre dont toute la masse est sur des pistes déjà attribuées donne 0/0 : ligne nulle, jamais retenue.
+            den = sub.sum(axis=1, keepdims=True) + absent[free_g][:, None]
+            sub = np.divide(sub, den, out=np.zeros_like(sub), where=den > 0)
             r2, c2 = linear_sum_assignment(-np.log(sub.T + 1e-12))
             for oi, gi in zip(r2, c2):
                 if sub[gi, oi] >= p.accept:
