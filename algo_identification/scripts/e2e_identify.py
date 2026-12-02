@@ -39,18 +39,76 @@ from appearance_finetune import Net  # noqa: E402
 from sam3_eval_chunks import box_iou  # noqa: E402
 
 
-def load_tracks(chunks_dir: Path, tracks_dir: Path, ks: list[int]):
-    """Fusionne les fichiers de segments en une seule TrackTable sur les images globales de la vidéo 5x (images de frontière comptées une fois)."""
+def _link_ids(prev_objs: list[dict], next_objs: list[dict], prev_map: dict[int, int], new_id, min_iou: float) -> dict[int, int]:
+    """Identifiants globaux des objets d'un segment, raccordés au segment précédent sur l'image commune.
+
+    Avec masques : appariement hongrois sur l'IoU des masques ; sans masques : appariement sur l'IoU des boîtes.
+    Les objets non raccordés reçoivent un nouvel identifiant global.
+    """
+    from goat_id.sam3_io import rle_decode
+    out: dict[int, int] = {}
+    if prev_objs and next_objs:
+        if all(o.get("mask_rle") for o in prev_objs + next_objs):
+            ma = np.stack([rle_decode(o["mask_rle"]).ravel() for o in prev_objs]).astype(np.float32)
+            mb = np.stack([rle_decode(o["mask_rle"]).ravel() for o in next_objs]).astype(np.float32)
+            inter = ma @ mb.T
+            iou = inter / np.maximum(ma.sum(1)[:, None] + mb.sum(1)[None] - inter, 1)
+        else:
+            iou = box_iou(np.array([o["box_xywh"] for o in prev_objs]), np.array([o["box_xywh"] for o in next_objs]))
+        r, c = linear_sum_assignment(-iou)
+        for i, j in zip(r, c):
+            if iou[i, j] >= min_iou and prev_objs[i]["obj_id"] in prev_map:
+                out[next_objs[j]["obj_id"]] = prev_map[prev_objs[i]["obj_id"]]
+    for o in next_objs:
+        if o["obj_id"] not in out:
+            out[o["obj_id"]] = new_id()
+    return out
+
+
+def load_tracks(chunks_dir: Path, tracks_dir: Path, ks: list[int], link: str = "auto", min_iou: float = 0.5):
+    """Fusionne les fichiers de segments en une seule TrackTable sur les images globales de la vidéo 5x (images de frontière comptées une fois).
+
+    Les identifiants SAM 3 recommencent à chaque segment (une session par segment) : avec link="auto", si les
+    en-têtes ne viennent pas d'un suivi continu (YOLO), les pistes sont raccordées d'un segment à l'autre sur
+    l'image commune et renumérotées avec des identifiants globaux.
+    """
     meta = json.loads((chunks_dir / "meta.json").read_text())
     step = meta["step"]
-    frames: dict[int, list[dict]] = {}
+    per_chunk: dict[int, dict[int, list[dict]]] = {}
+    continuous = True
     for k in ks:
+        per_chunk[k] = {}
         with (tracks_dir / f"chunk_{k:03d}.jsonl").open() as f:
             for line in f:
                 r = json.loads(line)
                 if r.get("type") == "header":
+                    continuous = continuous and "tracker" in r
                     continue
-                frames.setdefault(k * step + r["frame"], r["objects"])
+                per_chunk[k][r["frame"]] = r["objects"]
+    do_link = (link == "yes") or (link == "auto" and not continuous)
+    frames: dict[int, list[dict]] = {}
+    counter = iter(range(10 ** 9))
+    prev_k, prev_map = None, {}
+    for k in ks:
+        fr = per_chunk[k]
+        if do_link:
+            first = fr.get(0, [])
+            last_prev = per_chunk[prev_k].get(max(per_chunk[prev_k]), []) if prev_k is not None and per_chunk[prev_k] else []
+            mp = _link_ids(last_prev, first, prev_map, lambda: next(counter), min_iou) if prev_k is not None and prev_k == k - 1 \
+                else {o["obj_id"]: next(counter) for o in first}
+            for objs in fr.values():  # objets apparus après la première image du segment
+                for o in objs:
+                    if o["obj_id"] not in mp:
+                        mp[o["obj_id"]] = next(counter)
+            fr = {loc: [dict(o, obj_id=mp[o["obj_id"]]) for o in objs] for loc, objs in fr.items()}
+            prev_map = mp  # identifiant local du segment k -> identifiant global (sert au raccord suivant)
+        for loc, objs in fr.items():
+            g = k * step + loc
+            if do_link and loc == 0 and g in frames:
+                frames[g] = objs  # image commune : on garde la version du segment qui commence (détection fraîche)
+            else:
+                frames.setdefault(g, objs)
+        prev_k = k
     gfs = sorted(frames)
     table = TrackTable(step_hz=5.0)
     table.masks = []  # par pas : liste de RLE (ou None), dans le même ordre que table.objs[t]
