@@ -1,0 +1,19 @@
+# Environnements et caches
+.venv/
+__pycache__/
+.pytest_cache/
+
+# Données, poids et sorties : à partager hors du dépôt (Drive)
+data/
+models/
+work/
+*.pt
+*.mp4
+*.parquet
+*.xlsx
+*.npy
+*.npz
+algo_identification/results/
+
+# Scripts d'enchaînement propres à la machine de calcul (chemins locaux)
+algo_identification/scripts/run_*.sh
