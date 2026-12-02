@@ -25,8 +25,8 @@ import numpy as np
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from goat_id import AssignParams, Evidence, classifier_loglr, detect_contacts, identify  # noqa: E402
-from e2e_identify import classify_all, load_tracks  # noqa: E402
+from goat_id import AssignParams, Evidence, classifier_loglr, identify  # noqa: E402
+from e2e_identify import add_track_args, classify_all, load_tracks, prepare_tracks  # noqa: E402
 
 
 def main() -> None:
@@ -41,12 +41,14 @@ def main() -> None:
     ap.add_argument("--n-goats", type=int, default=14)
     ap.add_argument("--tau", type=float, default=0.3)
     ap.add_argument("--mask", action="store_true", help="griser les pixels hors du masque de la piste")
+    add_track_args(ap)
     args = ap.parse_args()
     out = Path(args.out)
     out.mkdir(parents=True, exist_ok=True)
     a, b = (int(v) for v in args.range.split("-"))
     ks = [k for k in range(a, b + 1) if (Path(args.tracks) / f"chunk_{k:03d}.jsonl").exists()]
     meta, table = load_tracks(Path(args.chunks), Path(args.tracks), ks)
+    table, _, contacts, settings = prepare_tracks(meta, table, args)
     stride = max(1, int(round(args.every * table.step_hz)))
     steps = set(range(0, table.T, stride))
     probs = classify_all(meta, table, args.video, args.weights, args.n_goats, 384, 0.15, steps=steps, use_mask=args.mask)
@@ -57,7 +59,7 @@ def main() -> None:
         for j, o in enumerate(table.objs[t].tolist()):
             ev.add(t, o, classifier_loglr(probs[t][j], args.tau))
             top1.append(float(probs[t][j].max()))
-    labels, _, _ = identify(table, ev, n, AssignParams(), contacts=detect_contacts(table))
+    labels, _, _ = identify(table, ev, n, AssignParams(p_swap=settings["p_swap"]), contacts=contacts)
     total = sum(len(l) for l in labels)
     labelled = sum(int((l >= 0).sum()) for l in labels)
     per_goat = np.zeros(n)
@@ -90,6 +92,7 @@ def main() -> None:
         "labelled_time_per_goat_share": [round(float(v), 3) for v in per_goat / max(per_goat.sum(), 1)],
         "label_changes_per_track_minute": round(changes / max(minutes * tracks_per_step, 1e-9), 3),
         "goat_minutes_never_labelled": int(missing), "goat_minutes_total": int(round(minutes)) * n,
+        "settings": settings,
     }
     (out / "consistency.json").write_text(json.dumps(rep, indent=1))
     print(json.dumps(rep))

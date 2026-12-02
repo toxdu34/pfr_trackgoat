@@ -32,12 +32,12 @@ from scipy.optimize import linear_sum_assignment
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from goat_id import AssignParams, Evidence, classifier_loglr, detect_contacts, identify  # noqa: E402
+from goat_id import AssignParams, Evidence, classifier_loglr, identify  # noqa: E402
 from goat_id.assign import label_runs  # noqa: E402
 from goat_id.backbones import IMAGENET  # noqa: E402
 from goat_id.sam3_io import rle_decode  # noqa: E402
 from appearance_finetune import Crops, Net  # noqa: E402
-from e2e_identify import classify_all, load_tracks, to_full  # noqa: E402
+from e2e_identify import add_track_args, classify_all, load_tracks, prepare_tracks, to_full  # noqa: E402
 
 GOATS = [f"G{i:02d}" for i in range(1, 15)]
 
@@ -45,13 +45,14 @@ GOATS = [f"G{i:02d}" for i in range(1, 15)]
 def pseudo_label_hour(chunks: Path, sam: Path, video: str, tag: str, weights: str, out: Path, args) -> pd.DataFrame:
     ks = sorted(int(p.stem.split("_")[1]) for p in sam.glob("chunk_*.jsonl"))
     meta, table = load_tracks(chunks, sam, ks)
+    table, _, contacts, settings = prepare_tracks(meta, table, args)
     stride = max(1, int(round(args.classify_every * table.step_hz)))
     probs = classify_all(meta, table, video, weights, 14, 384, 0.15, steps=set(range(0, table.T, stride)), use_mask=True)
     ev = Evidence(14)
     for t in range(0, table.T, stride):
         for j, o in enumerate(table.objs[t].tolist()):
             ev.add(t, o, classifier_loglr(probs[t][j], args.tau))
-    labels, confs, _ = identify(table, ev, 14, AssignParams(), contacts=detect_contacts(table))
+    labels, confs, _ = identify(table, ev, 14, AssignParams(p_swap=settings["p_swap"]), contacts=contacts)
     runs = [r for r in label_runs(table, labels, confs)
             if r["goat"] >= 0 and r["mean_conf"] >= args.min_conf and r["end_s"] - r["start_s"] >= args.min_run_s]
     every = max(1, int(round(args.every_s * table.step_hz)))
@@ -117,6 +118,7 @@ def main() -> None:
     ap.add_argument("--train-chunk-max", type=int, default=33)
     ap.add_argument("--test-min", type=int, default=40)
     ap.add_argument("--epochs", type=int, default=8)
+    add_track_args(ap)
     args = ap.parse_args()
     out = Path(args.out)
     out.mkdir(parents=True, exist_ok=True)

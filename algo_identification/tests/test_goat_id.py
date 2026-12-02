@@ -37,6 +37,18 @@ def test_contacts_end_event():
     assert detect_contacts(tab) == [(3, 1, 2)]
 
 
+def test_contacts_merge_short_separations():
+    tab = TrackTable(step_hz=1.0)
+    near = [[0.10, 0.1, 0.1, 0.1], [0.15, 0.1, 0.1, 0.1]]
+    far = [[0.10, 0.1, 0.1, 0.1], [0.60, 0.1, 0.1, 0.1]]
+    for boxes in (near, far, near, near, far, far, far, near, far, far, far):
+        tab.append([1, 2], boxes, [0.9, 0.9])
+    assert detect_contacts(tab) == [(1, 1, 2), (4, 1, 2), (8, 1, 2)]
+    # une séparation d'un pas est fusionnée ; celle de trois pas ne l'est pas
+    assert detect_contacts(tab, merge_gap=2) == [(4, 1, 2), (8, 1, 2)]
+    assert detect_contacts(tab, merge_gap=2, min_steps=2) == [(4, 1, 2)]
+
+
 def test_swap_is_recovered_with_contact():
     tab = _two_track_table()
     ev = Evidence(2)

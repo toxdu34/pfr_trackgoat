@@ -111,6 +111,7 @@ def load_tracks(chunks_dir: Path, tracks_dir: Path, ks: list[int], link: str = "
         prev_k = k
     gfs = sorted(frames)
     table = TrackTable(step_hz=5.0)
+    table.tracker = "yolo" if continuous else "sam"  # choisit le préréglage de TRACKER_PRESETS
     table.masks = []  # par pas : liste de RLE (ou None), dans le même ordre que table.objs[t]
     for g in gfs:
         objs = sorted(frames[g], key=lambda o: o["obj_id"])
@@ -125,6 +126,83 @@ def to_full(meta, box):
     s = meta["scale"]
     bx, by, bw, bh = box
     return [x0 + bx * ow / s, y0 + by * oh / s, bw * ow / s, bh * oh / s]
+
+
+def filter_table(meta, table: TrackTable, hull_slack: float | None = 20.0, min_len: int = 0):
+    """Retire les objets qui ne peuvent pas être une chèvre du parc, avant le HMM.
+
+    - hull_slack : le centre de la boîte doit être dans l'enveloppe convexe des boîtes annotées
+      (meta["roi_hull"], pixels pleine résolution), à `hull_slack` px près ; None désactive le test.
+      La découpe des segments déborde du parc : SAM y suit aussi des chèvres des parcs voisins.
+    - min_len : une piste présente sur moins de `min_len` pas au total est retirée.
+
+    Renvoie (nouvelle table, keep) ; keep[t] donne les indices conservés au pas t, pour filtrer
+    de la même façon des tableaux alignés sur la table d'origine (probabilités du classifieur).
+    """
+    hull = np.array(meta["roi_hull"], np.float32).reshape(-1, 1, 2) if hull_slack is not None else None
+    length: dict[int, int] = defaultdict(int)
+    for o in table.objs:
+        for x in o.tolist():
+            length[x] += 1
+    out = TrackTable(step_hz=table.step_hz)
+    masks = getattr(table, "masks", None)
+    out.masks = [] if masks is not None else None
+    keep = []
+    for t in range(table.T):
+        k = []
+        for j, (o, b) in enumerate(zip(table.objs[t].tolist(), table.boxes[t])):
+            if length[o] < min_len:
+                continue
+            if hull is not None:
+                x, y, w, h = to_full(meta, b)
+                if cv2.pointPolygonTest(hull, (float(x + w / 2), float(y + h / 2)), True) < -hull_slack:
+                    continue
+            k.append(j)
+        k = np.array(k, dtype=np.int64)
+        keep.append(k)
+        out.append(table.objs[t][k].tolist(), np.asarray(table.boxes[t]).reshape(-1, 4)[k].tolist(),
+                   np.asarray(table.scores[t])[k].tolist(), frame=table.frames[t])
+        if masks is not None:
+            out.masks.append([masks[t][j] for j in k])
+    out.tracker = getattr(table, "tracker", "sam")
+    return out, keep
+
+
+# Réglages par traqueur (balayage du 2 décembre, 18 h, minutes 40–59).
+# SAM 3 n'a fait aucun échange d'identité sur 826 chèvres-minutes : p_swap bas. Ses boîtes de chèvres
+# couchées côte à côte oscillent autour du seuil de contact : on fusionne les séparations de moins de
+# 2 s et on ignore les contacts de moins de 1 s. Sans ces réglages, ~1 400 contacts par minute font
+# fuir les identités et le HMM ne propage presque plus rien.
+TRACKER_PRESETS = {
+    "sam": {"hull_slack": 20.0, "min_len": 0, "contact_merge": 10, "contact_min_steps": 5, "p_swap": 0.02},
+    "yolo": {"hull_slack": 20.0, "min_len": 0, "contact_merge": 5, "contact_min_steps": 5, "p_swap": 0.2},
+}
+
+
+def add_track_args(ap: argparse.ArgumentParser) -> None:
+    g = ap.add_argument_group("pistes et HMM (par défaut : préréglage du traqueur, voir TRACKER_PRESETS)")
+    g.add_argument("--hull-slack", type=float, help="tolérance en px autour du parc ; négatif = pas de filtre")
+    g.add_argument("--min-len", type=int, help="longueur minimale d'une piste, en pas")
+    g.add_argument("--contact-merge", type=int, help="séparations fusionnées dans un même contact, en pas")
+    g.add_argument("--contact-min-steps", type=int, help="durée minimale d'un contact, en pas")
+    g.add_argument("--p-swap", type=float, help="probabilité d'échange à la fin d'un contact")
+
+
+def prepare_tracks(meta, table: TrackTable, args=None):
+    """Applique le préréglage du traqueur (surchargé par les options en ligne de commande).
+
+    Renvoie (table filtrée, keep, contacts, réglages) ; voir filter_table pour keep.
+    """
+    s = dict(TRACKER_PRESETS[getattr(table, "tracker", "sam")])
+    for k in s:
+        v = getattr(args, k, None) if args is not None else None
+        if v is not None:
+            s[k] = v
+    out, keep = filter_table(meta, table, hull_slack=None if s["hull_slack"] < 0 else s["hull_slack"],
+                             min_len=s["min_len"])
+    contacts = detect_contacts(out, min_steps=s["contact_min_steps"], merge_gap=s["contact_merge"])
+    s["tracker"] = out.tracker
+    return out, keep, contacts, s
 
 
 @torch.no_grad()
@@ -271,6 +349,7 @@ def main() -> None:
     ap.add_argument("--schedules", default="every:0.2,every:1,every:5,every:10,every:30,every:60,event:30,event:60")
     ap.add_argument("--classify-every", type=float, default=0.0,
                     help="n'exécute le classifieur que toutes les k secondes (0 = à chaque pas) ; limite le calcul")
+    add_track_args(ap)
     args = ap.parse_args()
     out = Path(args.out)
     out.mkdir(parents=True, exist_ok=True)
@@ -293,7 +372,12 @@ def main() -> None:
                              steps=steps, use_mask=args.mask)
         np.savez(cache, probs=np.array(probs, dtype=object))
     print(f"classifieur : {sum(len(p) for p in probs)} découpes en {time.time() - t0:.0f} s", flush=True)
-    contacts = detect_contacts(table)
+    # le cache porte sur la table non filtrée, ce qui le garde valable quand on change les réglages
+    table, keep, contacts, settings = prepare_tracks(meta, table, args)
+    probs = [p[k] for p, k in zip(probs, keep)]
+    (out / "settings.json").write_text(json.dumps(settings, indent=1))
+    print(f"réglages : {settings} ; {np.mean([len(o) for o in table.objs]):.1f} pistes par pas, "
+          f"{len(contacts) / (table.T / table.step_hz / 60):.0f} contacts par minute", flush=True)
     n = len(goats)
     rows = []
 
@@ -320,7 +404,8 @@ def main() -> None:
                 for j in np.flatnonzero(mask[t]):
                     ev.add(t, int(table.objs[t][j]), classifier_loglr(probs[t][j], args.tau))
                     calls += 1
-            labels, _, _ = identify(table, ev, n, AssignParams(smoothing=smoothing), contacts=contacts)
+            labels, _, _ = identify(table, ev, n, AssignParams(smoothing=smoothing, p_swap=settings["p_swap"]),
+                                    contacts=contacts)
             n_tracks_avg = np.mean([len(o) for o in table.objs])
             rows.append({"method": f"HMM {smoothing}, classifier {kind} {sec:g}s",
                          "calls_per_goat_min": round(calls / minutes / max(n_tracks_avg, 1), 1),
