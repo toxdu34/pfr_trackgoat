@@ -10,6 +10,8 @@
 
 Utilisation : python self_train.py --hour work/chunks_ch1_19h,work/sam3_ch1_19h,V19_5x.mp4,h19 [--hour ...] \
            --weights MODEL.pt --base-track work/track_crops_ch1_18h --out work/selftrain_r1
+Réentraîner sur des pseudo-étiquettes déjà extraites (sans refaire l'étape 1–2) :
+           python self_train.py --reuse-pseudo work/selftrain_r1 --base-track ... --out work/selftrain_r1b --balance
 """
 
 from __future__ import annotations
@@ -107,8 +109,12 @@ def pseudo_label_hour(chunks: Path, sam: Path, video: str, tag: str, weights: st
 
 def main() -> None:
     ap = argparse.ArgumentParser()
-    ap.add_argument("--hour", action="append", required=True, help="CHUNKS,SAM,VIDEO,TAG")
-    ap.add_argument("--weights", required=True)
+    ap.add_argument("--hour", action="append", default=[], help="CHUNKS,SAM,VIDEO,TAG")
+    ap.add_argument("--weights", help="classifieur qui produit les pseudo-étiquettes (inutile avec --reuse-pseudo)")
+    ap.add_argument("--reuse-pseudo", help="dossier d'une exécution précédente : reprend son pseudo_crops.csv et ses découpes")
+    ap.add_argument("--balance", action="store_true",
+                    help="tirage équilibré entre chèvres (poids inverse de l'effectif de chaque chèvre)")
+    ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--base-track", required=True, help="découpes de pistes de l'heure annotée (avec crops.csv)")
     ap.add_argument("--out", required=True)
     ap.add_argument("--classify-every", type=float, default=2.0)
@@ -123,12 +129,19 @@ def main() -> None:
     out = Path(args.out)
     out.mkdir(parents=True, exist_ok=True)
     t0 = time.time()
-    new = []
-    for h in args.hour:
-        chunks, sam, video, tag = h.split(",")
-        new.append(pseudo_label_hour(Path(chunks), Path(sam), video, tag, args.weights, out, args))
-    new = pd.concat(new, ignore_index=True)
-    new.to_csv(out / "pseudo_crops.csv", index=False)
+    if args.reuse_pseudo:
+        pseudo_root = Path(args.reuse_pseudo)
+        new = pd.read_csv(pseudo_root / "pseudo_crops.csv")
+    else:
+        if not args.hour or not args.weights:
+            ap.error("--hour et --weights sont nécessaires sans --reuse-pseudo")
+        pseudo_root = out
+        new = []
+        for h in args.hour:
+            chunks, sam, video, tag = h.split(",")
+            new.append(pseudo_label_hour(Path(chunks), Path(sam), video, tag, args.weights, out, args))
+        new = pd.concat(new, ignore_index=True)
+        new.to_csv(out / "pseudo_crops.csv", index=False)
 
     base_root = Path(args.base_track)
     base = pd.read_csv(base_root / "crops.csv")
@@ -136,13 +149,19 @@ def main() -> None:
     tr = tr[tr.groupby(["goat_id", "chunk"]).cumcount() % 2 == 0]
     te = base[(base.chunk >= args.test_min) & (base.local_frame == 0) & (base.masked.fillna("") != "")]
     gi = {g: i for i, g in enumerate(GOATS)}
-    paths = [str(base_root / p) for p in tr.masked] + [str(out / p) for p in new.masked]
+    paths = [str(base_root / p) for p in tr.masked] + [str(pseudo_root / p) for p in new.masked]
     y = np.concatenate([tr.goat_id.map(gi).to_numpy(), new.goat_id.map(gi).to_numpy()])
     tf_train = T.Compose([T.RandomResizedCrop(384, scale=(0.7, 1.0), ratio=(0.75, 1.33)), T.RandomRotation(180),
                           T.ColorJitter(0.2, 0.2, 0.0), T.ToTensor(), T.Normalize(*IMAGENET)])
     tf_test = T.Compose([T.Resize((384, 384)), T.ToTensor(), T.Normalize(*IMAGENET)])
-    dl = torch.utils.data.DataLoader(Crops(paths, y, tf_train), batch_size=24, shuffle=True, num_workers=12, drop_last=True)
-    torch.manual_seed(0)
+    torch.manual_seed(args.seed)
+    sampler = None
+    if args.balance:  # chaque chèvre est tirée aussi souvent que les autres, quel que soit son nombre de découpes
+        counts = np.bincount(y, minlength=len(GOATS))
+        sampler = torch.utils.data.WeightedRandomSampler(torch.as_tensor(1.0 / counts[y], dtype=torch.double),
+                                                         num_samples=len(y), replacement=True)
+    dl = torch.utils.data.DataLoader(Crops(paths, y, tf_train), batch_size=24, shuffle=sampler is None, sampler=sampler,
+                                     num_workers=12, drop_last=True)
     net = Net(14).cuda()
     opt = torch.optim.AdamW([{"params": net.enc.parameters(), "lr": 1e-4}, {"params": net.head.parameters(), "lr": 1e-3}],
                             weight_decay=1e-4)
@@ -178,8 +197,11 @@ def main() -> None:
         idx = np.flatnonzero(te.chunk.to_numpy() == c)
         r, cc = linear_sum_assignment(-np.log(P[idx] + 1e-9))
         hits += int((cc == yt[idx[r]]).sum())
-    res = {"n_train_base": len(tr), "n_train_pseudo": len(new), "testB_top1": round(float((P.argmax(1) == yt).mean()), 3),
-           "testB_hungarian": round(hits / len(yt), 3), "minutes": round((time.time() - t0) / 60, 1)}
+    per_goat = {g: round(float((P.argmax(1)[yt == i] == i).mean()), 3) for i, g in enumerate(GOATS) if (yt == i).any()}
+    res = {"n_train_base": len(tr), "n_train_pseudo": len(new), "balance": args.balance, "seed": args.seed,
+           "train_per_goat": dict(zip(GOATS, np.bincount(y, minlength=len(GOATS)).tolist())),
+           "testB_top1": round(float((P.argmax(1) == yt).mean()), 3), "testB_hungarian": round(hits / len(yt), 3),
+           "testB_top1_per_goat": per_goat, "minutes": round((time.time() - t0) / 60, 1)}
     torch.save(net.state_dict(), out / "miewid_selftrain_masked.pt")
     (out / "results.json").write_text(json.dumps(res, indent=1))
     print(json.dumps(res))
