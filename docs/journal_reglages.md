@@ -33,6 +33,7 @@ Sauf mention contraire, les chiffres sont obtenus hors ligne (lissage avant-arri
 - Tout est mesuré sur la même heure et la même caméra. La tenue sur une autre heure reste à vérifier, avec les annotations de 19 h–21 h demandées dans `protocole_annotation.md`.
 - Le test a servi à choisir plusieurs fois (R2, R3, R5, R6) : ses chiffres sont un peu optimistes. La validation est petite et a été lue à chaque entrée.
 - Les réglages R5 et R6 ont été choisis avec un seul classifieur auto-entraîné. Avec l'enveloppe actuelle, quatre entraînements sur les mêmes données donnent de 83,0 à 90,9 % de moyenne sur le test (R7).
+- La validation compte aussi l'image de la minute 40, dernière image du segment 39 : 7 images et 98 chèvres, dont 14 appartiennent aussi au test. Toutes les entrées gardent cette définition, pour rester comparables.
 - L'enveloppe du parc (R2) est calculée à partir des boîtes annotées de toute l'heure, test compris. Elle ne décrit que la géométrie fixe du parc, pas les identités ; sur un nouveau site, on la tracerait une fois à la main.
 
 ## Réglages en vigueur
@@ -243,14 +244,63 @@ Fichiers : `scripts/reglages/equilibrage_g02.sh` (entraînements et évaluations
 
 R7 a refait cette comparaison avec quatre classifieurs : le contour gagne de 3,0 à 10,6 points sur le test et en perd 0,3 à 0,7 sur la validation, chaque fois. Cela ne change ni la décision ni la règle.
 
+## R9 — Temps réel : retard d'affichage (3 décembre)
+
+**Question.** En temps réel, le HMM n'a que la passe avant. Si l'affichage accepte quelques secondes de retard, l'identité montrée à l'instant t peut tenir compte des indices jusqu'à t + L : c'est le lissage à retard fixe. Quel retard faut-il pour retrouver le calcul hors ligne ?
+
+**Essai** (`scripts/reglages/retard_fixe.py`, fonction `posteriors_lag` de `goat_id/assign.py`). Pistes YOLO-seg, préréglage en place, classifieur r1 appelé toutes les secondes, c'est-à-dire le calendrier du temps réel. Retards de 0 à 60 s. Le script vérifie deux cas limites : un retard nul redonne la passe avant, et un retard plus long que la vidéo redonne l'avant-arrière (écarts inférieurs à 10⁻¹⁵).
+
+**Règle écrite avant.** On retient le plus petit retard qui, sur le test avec le filtre en place, perd au plus une chèvre par rapport à l'avant-arrière avec le même calendrier. La validation n'est lue qu'ensuite.
+
+| Retard | Test, enveloppe actuelle | Test, contour (R8) | Validation, les deux filtres |
+|---|---|---|---|
+| 0 s (passe avant) | 92,9 % (260) | 93,6 % (262) | 96,9 % |
+| 2 s | 93,2 % | 94,3 % | 96,9 % |
+| 10 s | 93,2 % | 94,6 % | 95,9 % |
+| 30 s | 93,9 % | 95,0 % | 96,9 % |
+| 60 s | 93,9 % | 95,4 % | 96,9 % |
+| Hors ligne (avant-arrière) | 93,2 % (261) | 96,1 % (269) | 96,9 % |
+
+- Avec le filtre en place, la passe avant ne perd qu'une chèvre sur le hors ligne : la règle retient **0 s**, et la validation est identique (96,9 %). Un appel au classifieur chaque seconde compte plus que le lissage : la passe avant seule à 1 s (92,9 %) fait mieux que l'avant-arrière avec un appel toutes les 10 s (91,4 %).
+- Avec le contour, le retard compte davantage : 262 chèvres sans retard, 267 à 60 s, 269 hors ligne. Si R8 adopte le contour, il faudra refaire ce calcul avec lui ; aucun retard jusqu'à 60 s n'y perd alors moins de deux chèvres.
+- Avec le calendrier à 1 s, le classifieur voit l'image évaluée elle-même, sans le décalage des autres calendriers. C'est bien ce qui se passe en temps réel, mais ce calendrier est avantagé par rapport aux chiffres hors ligne à 5–60 s.
+
+**Décision.** La démonstration en temps réel (`scripts/demo_incrustation.py`) affiche les identités sans retard, avec un appel au classifieur par seconde. Les chiffres hors ligne ne changent pas.
+
+Fichiers : `docs/reglages/retard_fixe.csv`.
+
+## R10 — Moyenne des quatre classifieurs : règle fixée avant 19 h–21 h (3 décembre)
+
+**Constat.** R7 a montré que le score varie fortement d'un entraînement à l'autre. Faire la moyenne des probabilités des quatre classifieurs auto-entraînés (« ens4 ») ne demande aucun entraînement de plus, et devrait rendre le résultat moins dépendant de la graine.
+
+**Règle**, écrite dans `scripts/evaluation_heures.py` avant de recevoir les annotations de 19 h–21 h. Avec le filtre retenu par R8, on remplace r1 par ens4 si, sur 19 h–21 h, ens4 dépasse r1 de plus d'une chèvre annotée en moyenne à 5, 10 et 30 s, et s'il n'est pas inférieur à r1 sur la validation de 18 h.
+
+**Chiffres de 18 h, pour information seulement** (moyenne à 5, 10 et 30 s, YOLO-seg). Ils ne décident rien : le test de 18 h a déjà servi à régler la chaîne.
+
+| Classifieur | Test, enveloppe actuelle | Test, contour | Validation, enveloppe actuelle | Validation, contour |
+|---|---|---|---|---|
+| r1 (en place) | 90,95 % | 93,93 % | 95,24 % | 94,90 % |
+| ens4 (moyenne des quatre) | 85,83 % | 94,76 % | 95,58 % | 95,24 % |
+| masked (18 h seulement, avant l'auto-apprentissage) | 89,88 % | 92,02 % | – | – |
+
+- Avec l'enveloppe actuelle, ens4 se place entre les graines (83,0–90,9 %) : la moyenne n'empêche pas une chèvre voisine de prendre une identité. Avec le contour, il fait mieux que chacune des quatre graines.
+- Le classifieur d'avant l'auto-apprentissage n'est qu'un point en dessous de r1 de bout en bout, alors qu'il reconnaît bien moins de chèvres sur une image seule (74,3 % contre 90,0 % aux images annotées). Le HMM compense une bonne partie de l'écart.
+
+## Préparation de l'évaluation sur 19 h–21 h (3 décembre)
+
+- **Probabilités calculées d'avance** (`scripts/probs_heure.py`, machine de calcul) sur les heures entières de 19 h et 20 h. Pistes YOLO-seg : les cinq classifieurs r1, masked, nobal_s1, bal_s0 et bal_s1, en un seul décodage de la vidéo. Pistes SAM : r1. Sur la validation de 18 h, le script redonne exactement le cache d'`e2e_identify.py` (écart maximal 0).
+- **Témoin.** r1 a vu la vidéo de 19 h–21 h, sans étiquettes, pendant l'auto-apprentissage : son score sur ces heures risque d'être optimiste. Le classifieur masked ne l'a jamais vue. L'écart entre les deux montrera ce que l'auto-apprentissage apporte réellement sur une autre heure.
+- **Script d'évaluation** (`scripts/evaluation_heures.py`). Il lit les fichiers des annotateurs (G01–G14, `X`, `?`, lignes ajoutées), applique R8 et R10 une seule fois et rapporte le reste sans rien décider : témoin, graines seules, SAM, temps réel, détail par chèvre. Avant usage, il a été vérifié sur 18 h : il redonne exactement les 48 valeurs de `docs/reglages/equilibrage_graines.csv`.
+- Il tourne sur un ordinateur sans carte graphique, à partir d'un paquet rapatrié de la machine de calcul (hors dépôt, environ 850 Mo). Le paquet contient les pistes sans les pixels des masques, les probabilités et l'annotation de 18 h. Pour SAM, on garde les masques de la première et de la dernière image de chaque segment, qui servent au raccord (R1).
+
 ## Questions ouvertes
 
-1. **Autre heure.** Aucun réglage n'a été vérifié en dehors de 18 h–19 h. C'est la priorité dès que les annotations de 19 h–21 h existeront ; elles trancheront aussi R8.
+1. **Autre heure.** Aucun réglage n'a été vérifié en dehors de 18 h–19 h. C'est la priorité dès que les annotations de 19 h–21 h existeront ; elles trancheront R8 et R10, avec les règles déjà écrites.
 2. **p_swap 0,01 pour SAM** (R2) : meilleur à 30 s sur le test et sur la validation, à confirmer sur une autre heure.
 3. **accept < 0,3** n'a pas été testé pour YOLO-seg.
 4. **G02** : une bonne partie de ses erreurs vient des chèvres voisines qui prennent son identité (R8). Le rééquilibrage des classes n'aide pas (R7).
 5. **Variabilité entre graines** (R7) : avec l'enveloppe actuelle, le score du test varie de 8 points selon la graine d'entraînement ; avec le contour tracé à la main, de 2 points. Un chiffre de bout en bout obtenu avec un seul entraînement est donc à prendre avec cette marge.
-6. **Temps réel** : seule la passe avant est disponible pour l'instant. Un lissage à retard fixe (afficher l'identité avec quelques secondes de retard) n'est pas encore écrit.
+6. **Temps réel** : le lissage à retard fixe est écrit et mesuré (R9). Avec le filtre en place, il n'apporte rien ; à revoir avec le contour si R8 l'adopte.
 
 ## Ajouter une entrée
 

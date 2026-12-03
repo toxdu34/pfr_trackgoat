@@ -117,3 +117,22 @@ def test_simulated_end_to_end_sanity():
     labels, _, _ = identify(sim.table, ev, sim.cfg.n_goats)
     m = identity_metrics(sim.gt, labels)
     assert m["precision"] > 0.9 and m["correct_time_fraction"] > 0.6
+
+
+def test_fixed_lag_matches_forward_and_forward_backward():
+    from goat_id.assign import posteriors, posteriors_lag
+    sim = simulate(SimConfig(duration_s=120, read_rate_per_s=0.5, seed=2))
+    mm = MarkModel(sim.codes, sim.goat_codes, confusable=sim.confusable)
+    ev = Evidence(sim.cfg.n_goats)
+    for t, o, c, conf in sim.mark_reads:
+        ev.add(t, o, mm.llr(c, conf))
+    tab, n = sim.table, sim.cfg.n_goats
+    con = detect_contacts(tab)
+    fwd = posteriors(tab, ev, con, n, AssignParams(smoothing="forward"))
+    fb = posteriors(tab, ev, con, n, AssignParams())
+    lag = posteriors_lag(tab, ev, con, n, [0, 10, tab.T], AssignParams())
+    for t in range(tab.T):
+        assert np.allclose(lag[0][t], fwd[t]) and np.allclose(lag[tab.T][t], fb[t])
+    # un retard intermédiaire se situe entre les deux : identique à l'avant-arrière quand t + 10 atteint la fin
+    assert np.allclose(lag[10][tab.T - 5], fb[tab.T - 5])
+

@@ -84,13 +84,10 @@ def _emission(t: int, ids: np.ndarray, evidence: Evidence, n: int) -> np.ndarray
     return E
 
 
-def posteriors(table: TrackTable, evidence: Evidence, contacts: list[tuple[int, int, int]],
-               n_goats: int, params: AssignParams | None = None) -> list[np.ndarray]:
-    """gamma[t] a la forme (N, K_t + 1) : P(la chèvre g est sur la piste k au pas t) ; dernière colonne = ABSENT."""
-    p = params or AssignParams()
+def _forward(table: TrackTable, evidence: Evidence, contacts: list[tuple[int, int, int]], n_goats: int,
+             p: AssignParams) -> tuple[list[np.ndarray], list, list]:
+    """Passe avant : alphas normalisés, matrices de transition et d'émission de chaque pas (pour les passes arrière)."""
     T = table.T
-    if T == 0:
-        return []
     by_step = contacts_by_step(contacts)
     ids0 = table.objs[0]
     k0 = len(ids0)
@@ -112,6 +109,17 @@ def posteriors(table: TrackTable, evidence: Evidence, contacts: list[tuple[int, 
         alphas.append(a)
         As.append(A)
         Es.append(E)
+    return alphas, As, Es
+
+
+def posteriors(table: TrackTable, evidence: Evidence, contacts: list[tuple[int, int, int]],
+               n_goats: int, params: AssignParams | None = None) -> list[np.ndarray]:
+    """gamma[t] a la forme (N, K_t + 1) : P(la chèvre g est sur la piste k au pas t) ; dernière colonne = ABSENT."""
+    p = params or AssignParams()
+    T = table.T
+    if T == 0:
+        return []
+    alphas, As, Es = _forward(table, evidence, contacts, n_goats, p)
     if p.smoothing == "forward":
         return alphas
     gammas: list[np.ndarray] = [None] * T  # type: ignore[list-item]
@@ -124,6 +132,34 @@ def posteriors(table: TrackTable, evidence: Evidence, contacts: list[tuple[int, 
         g = alphas[t - 1] * b
         gammas[t - 1] = g / g.sum(axis=1, keepdims=True)
     return gammas
+
+
+def posteriors_lag(table: TrackTable, evidence: Evidence, contacts: list[tuple[int, int, int]], n_goats: int,
+                   lags: list[int], params: AssignParams | None = None, steps=None) -> dict[int, dict[int, np.ndarray]]:
+    """Lissage à retard fixe, pour un affichage en temps réel avec un retard : {lag: {t: gamma_t}}, où gamma_t utilise
+    les indices jusqu'au pas t + lag. lag = 0 redonne la passe avant ; lag ≥ T, l'avant-arrière.
+
+    Calculé seulement aux pas `steps` (tous par défaut) : une passe avant, puis une courte passe arrière par pas,
+    d'où un coût proportionnel à len(steps) × lag.
+    """
+    p = params or AssignParams()
+    T = table.T
+    if T == 0:
+        return {lag: {} for lag in lags}
+    alphas, As, Es = _forward(table, evidence, contacts, n_goats, p)
+    steps = range(T) if steps is None else steps
+    out: dict[int, dict[int, np.ndarray]] = {}
+    for lag in lags:
+        out[lag] = {}
+        for t in steps:
+            end = min(t + lag, T - 1)
+            b = np.ones_like(alphas[end])
+            for u in range(end, t, -1):
+                b = (Es[u] * b) @ As[u].T
+                b /= b.sum(axis=1, keepdims=True)
+            g = alphas[t] * b
+            out[lag][t] = g / g.sum(axis=1, keepdims=True)
+    return out
 
 
 def _assign_step(G: np.ndarray, k: int, p: AssignParams) -> tuple[np.ndarray, np.ndarray]:
