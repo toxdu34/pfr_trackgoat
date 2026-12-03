@@ -24,19 +24,17 @@ from pathlib import Path
 import cv2
 import numpy as np
 import pandas as pd
-import torch
-import torchvision.transforms as T
-from PIL import Image
 from scipy.optimize import linear_sum_assignment
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from goat_id import AssignParams, Evidence, TrackTable, classifier_loglr, detect_contacts, identify  # noqa: E402
-from goat_id.backbones import IMAGENET  # noqa: E402
 from goat_id.events import contacts_by_step  # noqa: E402
-from appearance_finetune import Net  # noqa: E402
 from sam3_eval_chunks import box_iou  # noqa: E402
+
+# PyTorch n'est importé que par classify_all : le reste (pistes, HMM, évaluation) tourne sur une machine sans carte
+# graphique ni PyTorch, à partir des probabilités mises en cache.
 
 
 def _link_ids(prev_objs: list[dict], next_objs: list[dict], prev_map: dict[int, int], new_id, min_iou: float) -> dict[int, int]:
@@ -217,21 +215,39 @@ def prepare_tracks(meta, table: TrackTable, args=None):
     return out, keep, contacts, s
 
 
-@torch.no_grad()
-def classify_all(meta, table: TrackTable, video: str, weights: str, n_classes: int, size: int, pad: float,
-                 device: str = "cuda", steps: set[int] | None = None, use_mask: bool = False) -> list[np.ndarray]:
+def classify_all(*args, **kwargs):
+    import torch
+    with torch.no_grad():
+        return _classify_all(*args, **kwargs)
+
+
+def _classify_all(meta, table: TrackTable, video: str, weights: str | list[str], n_classes: int, size: int, pad: float,
+                  device: str = "cuda", steps: set[int] | None = None, use_mask: bool = False):
     """Probabilités du classifieur pour chaque piste à chaque pas (ou seulement à `steps` ; les autres restent uniformes).
-    Avec use_mask, les pixels hors du masque SAM de la piste sont mis en gris (comme dans build_track_crops.py)."""
+    Avec use_mask, les pixels hors du masque SAM de la piste sont mis en gris (comme dans build_track_crops.py).
+
+    `weights` peut être une liste de poids : chaque découpe passe alors dans tous les modèles, et la vidéo n'est
+    décodée qu'une fois (le décodage, et non le réseau, limite la vitesse). On reçoit une liste de résultats, un par
+    modèle, chacun identique à ce que donnerait un appel séparé."""
+    import torch
+    import torchvision.transforms as T
+    from PIL import Image
+    from appearance_finetune import Net
+    from goat_id.backbones import IMAGENET
     from goat_id.sam3_io import rle_decode
     x0, y0, _, _ = meta["crop_xywh"]
     ow, oh = meta["out_size"]
     sc = meta["scale"]
     ch_w, ch_h = int(round(ow / sc)), int(round(oh / sc))
-    net = Net(n_classes).to(device).eval()
-    net.load_state_dict(torch.load(weights, map_location=device))
+    many = not isinstance(weights, str)
+    nets = []
+    for w in (weights if many else [weights]):
+        net = Net(n_classes).to(device).eval()
+        net.load_state_dict(torch.load(w, map_location=device))
+        nets.append(net)
     tf = T.Compose([T.Resize((size, size)), T.ToTensor(), T.Normalize(*IMAGENET)])
     want = {f: t for t, f in enumerate(table.frames) if steps is None or t in steps}
-    probs: list[np.ndarray] = [np.full((len(o), n_classes), 1.0 / n_classes) for o in table.objs]
+    per_net: list[list[np.ndarray]] = [[np.full((len(o), n_classes), 1.0 / n_classes) for o in table.objs] for _ in nets]
     cap = cv2.VideoCapture(video)
     last = max(want)
     batch, index = [], []
@@ -240,10 +256,11 @@ def classify_all(meta, table: TrackTable, video: str, weights: str, n_classes: i
         if not batch:
             return
         x = torch.stack(batch).to(device)
-        with torch.autocast("cuda", dtype=torch.float16):
-            p = torch.softmax(net(x)[0].float(), 1).cpu().numpy()
-        for (t, j), pr in zip(index, p):
-            probs[t][j] = pr
+        for net, probs in zip(nets, per_net):
+            with torch.autocast("cuda", dtype=torch.float16):
+                p = torch.softmax(net(x)[0].float(), 1).cpu().numpy()
+            for (t, j), pr in zip(index, p):
+                probs[t][j] = pr
         batch.clear()
         index.clear()
 
@@ -256,20 +273,19 @@ def classify_all(meta, table: TrackTable, video: str, weights: str, n_classes: i
         _, im = cap.retrieve()
         t = want[fi]
         H, W = im.shape[:2]
-        probs[t] = np.zeros((len(table.objs[t]), n_classes))
+        for probs in per_net:
+            probs[t] = np.full((len(table.objs[t]), n_classes), 1.0 / n_classes)  # remplacé par le réseau si découpe valide
         rgb = cv2.cvtColor(im, cv2.COLOR_BGR2RGB)
         for j, box in enumerate(table.boxes[t]):
             x, y, w, h = to_full(meta, box)
             a0, b0 = int(max(0, x - pad * w)), int(max(0, y - pad * h))
             a1, b1 = int(min(W, x + w + pad * w)), int(min(H, y + h + pad * h))
             if a1 - a0 < 8 or b1 - b0 < 8:
-                probs[t][j] = 1.0 / n_classes
                 continue
             crop = rgb[b0:b1, a0:a1]
             if use_mask:
                 rle = table.masks[t][j]
                 if rle is None:
-                    probs[t][j] = 1.0 / n_classes
                     continue
                 # projeter la fenêtre de découpe dans le masque de l'image du segment et ne redimensionner que cette fenêtre
                 m = rle_decode(rle)
@@ -287,7 +303,7 @@ def classify_all(meta, table: TrackTable, video: str, weights: str, n_classes: i
             if len(batch) == 256:
                 flush()
     flush()
-    return probs
+    return per_net if many else per_net[0]
 
 
 def schedule_mask(table: TrackTable, kind: str, sec: float, contacts) -> list[np.ndarray]:
